@@ -1,7 +1,7 @@
 import express from 'express';
 import { supabase } from '../config/supabase.js';
 import logger from '../config/logger.js';
-import { ollamaService } from '../services/ollama.js';
+import { syncEndpointModels } from '../services/modelSync.js';
 
 const router = express.Router();
 
@@ -21,38 +21,24 @@ router.post('/sync-models/:endpointId', async (req, res) => {
 
     logger.info(`Syncing models from ${endpoint.base_url}`);
 
-    const ollamaModels = await ollamaService.fetchModels(endpoint.base_url);
+    const count = await syncEndpointModels(endpoint, { force: true });
 
-    logger.info(`Found ${ollamaModels.length} models from Ollama API`);
-
-    const modelsToInsert = ollamaModels.map(m => ({
-      endpoint_id: endpointId,
-      name: m.name,
-      model_id: m.model || m.name,
-      size: m.size,
-      digest: m.digest,
-      modified_at: m.modified_at,
-      is_enabled: true
-    }));
-
-    const { data: syncedModels, error: syncError } = await supabase
+    const { data: syncedModels, error: modelsError } = await supabase
       .from('models')
-      .upsert(modelsToInsert, {
-        onConflict: 'endpoint_id,model_id',
-        ignoreDuplicates: false
-      })
-      .select();
+      .select('*')
+      .eq('endpoint_id', endpointId)
+      .eq('is_enabled', true);
 
-    if (syncError) {
-      logger.error('Sync error:', syncError);
-      throw syncError;
+    if (modelsError) {
+      logger.error('Sync error:', modelsError);
+      throw modelsError;
     }
 
-    logger.info(`Successfully synced ${syncedModels?.length || 0} models`);
+    logger.info(`Successfully synced ${count} models`);
 
     res.json({
       message: 'Models synced successfully',
-      count: syncedModels?.length || 0,
+      count,
       models: syncedModels
     });
   } catch (error) {

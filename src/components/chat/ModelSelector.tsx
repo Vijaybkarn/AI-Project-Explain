@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Model } from '../../types';
 import { useApi } from '../../hooks/useApi';
 import { ChevronDown, Bot } from 'lucide-react';
@@ -9,96 +9,117 @@ interface ModelSelectorProps {
   disabled?: boolean;
 }
 
+const MODEL_REFRESH_INTERVAL_MS = 60_000;
+
 export function ModelSelector({ selectedModelId, onModelSelect, disabled }: ModelSelectorProps) {
   const [models, setModels] = useState<Model[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
   const { apiRequest } = useApi();
+  const onModelSelectRef = useRef(onModelSelect);
+  const selectedModelIdRef = useRef(selectedModelId);
+  const hasAutoSelectedRef = useRef(false);
+
+  onModelSelectRef.current = onModelSelect;
+  selectedModelIdRef.current = selectedModelId;
+
+  const loadModels = useCallback(
+    async (options?: { refresh?: boolean; showLoading?: boolean }) => {
+      const showLoading = options?.showLoading ?? false;
+
+      try {
+        if (showLoading) {
+          setLoading(true);
+        }
+        setError(null);
+
+        const query = options?.refresh ? '?refresh=1' : '';
+        const data = await apiRequest<Model[]>(`/api/models${query}`);
+
+        setModels(data || []);
+
+        if (
+          data &&
+          data.length > 0 &&
+          !selectedModelIdRef.current &&
+          !hasAutoSelectedRef.current
+        ) {
+          hasAutoSelectedRef.current = true;
+          onModelSelectRef.current(data[0].id);
+        } else if (
+          data &&
+          data.length > 0 &&
+          selectedModelIdRef.current &&
+          !data.some((m) => m.id === selectedModelIdRef.current)
+        ) {
+          onModelSelectRef.current(data[0].id);
+        }
+      } catch (err) {
+        const errorMessage = err instanceof Error ? err.message : 'Failed to load models';
+        setError(errorMessage);
+      } finally {
+        if (showLoading) {
+          setLoading(false);
+        }
+      }
+    },
+    [apiRequest]
+  );
 
   useEffect(() => {
     let cancelled = false;
 
-    const fetchModels = async () => {
+    const initialLoad = async () => {
       try {
-        console.log('🔍 ModelSelector: Starting to fetch models...');
         setLoading(true);
         setError(null);
-        
-        console.log('📡 ModelSelector: Making API request to /api/models');
-        const data = await apiRequest<Model[]>('/api/models');
-
-        if (cancelled) {
-          console.log('⚠️  ModelSelector: Request cancelled');
-          return;
-        }
-
-        console.log(`✅ ModelSelector: Received ${data?.length || 0} model(s) from API`);
-        
-        if (data && data.length > 0) {
-          console.log('📋 ModelSelector: Models received:');
-          data.forEach((m, i) => {
-            console.log(`   ${i + 1}. ${m.name} (ID: ${m.id}, Model ID: ${m.model_id})`);
-          });
-        } else {
-          console.warn('⚠️  ModelSelector: No models received (empty array)');
-          console.warn('   This will disable the model selector dropdown');
-        }
+        const data = await apiRequest<Model[]>('/api/models?refresh=1');
+        if (cancelled) return;
 
         setModels(data || []);
 
-        if (data && data.length > 0 && !selectedModelId) {
-          console.log(`🎯 ModelSelector: Auto-selecting first model: ${data[0].name} (${data[0].id})`);
-          onModelSelect(data[0].id);
-        } else if (!selectedModelId) {
-          console.warn('⚠️  ModelSelector: Cannot auto-select - no models available');
+        if (data && data.length > 0 && !selectedModelIdRef.current) {
+          hasAutoSelectedRef.current = true;
+          onModelSelectRef.current(data[0].id);
         }
       } catch (err) {
-        if (cancelled) {
-          console.log('⚠️  ModelSelector: Request cancelled after error');
-          return;
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : 'Failed to load models');
         }
-        const errorMessage = err instanceof Error ? err.message : 'Failed to load models';
-        console.error('❌ ModelSelector: Error fetching models:', err);
-        console.error('   Error message:', errorMessage);
-        setError(errorMessage);
       } finally {
         if (!cancelled) {
-          console.log('🏁 ModelSelector: Fetch completed, setting loading to false');
           setLoading(false);
         }
       }
     };
 
-    fetchModels();
+    initialLoad();
+
+    const intervalId = window.setInterval(() => {
+      loadModels({ refresh: true });
+    }, MODEL_REFRESH_INTERVAL_MS);
 
     return () => {
-      console.log('🧹 ModelSelector: Cleanup - cancelling request');
       cancelled = true;
+      window.clearInterval(intervalId);
     };
-  }, []);
+  }, [apiRequest, loadModels]);
 
-  const selectedModel = models.find(m => m.id === selectedModelId);
+  const handleToggleDropdown = () => {
+    const willOpen = !open;
+    setOpen(willOpen);
+    if (willOpen) {
+      loadModels({ refresh: true });
+    }
+  };
 
-  // Log button state for debugging
-  useEffect(() => {
-    console.log('🔘 ModelSelector: Button state update:', {
-      disabled,
-      loading,
-      modelsCount: models.length,
-      isDisabled: disabled || loading || models.length === 0,
-      selectedModelId,
-      selectedModelName: selectedModel?.name || 'None'
-    });
-  }, [disabled, loading, models.length, selectedModelId, selectedModel]);
+  const selectedModel = models.find((m) => m.id === selectedModelId);
 
   return (
     <div className="relative w-full flex items-center justify-center">
       <button
-        onClick={() => {
-          console.log('🖱️  ModelSelector: Button clicked, opening dropdown');
-          setOpen(!open);
-        }}
+        onClick={handleToggleDropdown}
         disabled={disabled || loading || models.length === 0}
         className="px-3 py-1.5 bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 dark:hover:bg-slate-600 border border-slate-300 dark:border-slate-600 rounded-lg flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed transition-all text-xs"
       >
@@ -106,17 +127,16 @@ export function ModelSelector({ selectedModelId, onModelSelect, disabled }: Mode
         <span className="font-medium text-slate-700 dark:text-slate-300 truncate max-w-[150px]">
           {loading ? 'Loading...' : error ? 'Error' : selectedModel?.name || 'Select model'}
         </span>
-        <ChevronDown className={`w-3 h-3 text-slate-500 dark:text-slate-400 flex-shrink-0 transition-transform duration-200 ${open ? 'rotate-180' : ''}`} />
+        <ChevronDown
+          className={`w-3 h-3 text-slate-500 dark:text-slate-400 flex-shrink-0 transition-transform duration-200 ${open ? 'rotate-180' : ''}`}
+        />
       </button>
 
       {open && !loading && models.length > 0 && (
         <>
-          <div
-            className="fixed inset-0 z-40"
-            onClick={() => setOpen(false)}
-          />
+          <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
           <div className="absolute bottom-full left-1/2 -translate-x-1/2 mb-2 bg-white dark:bg-slate-700 border-2 border-slate-200 dark:border-slate-600 rounded-xl shadow-2xl z-50 max-h-80 overflow-y-auto animate-fade-in min-w-[280px]">
-            {models.map(model => (
+            {models.map((model) => (
               <button
                 key={model.id}
                 onClick={() => {
@@ -124,7 +144,9 @@ export function ModelSelector({ selectedModelId, onModelSelect, disabled }: Mode
                   setOpen(false);
                 }}
                 className={`w-full text-left px-4 py-3 hover:bg-slate-50 dark:hover:bg-slate-600 transition-all border-b border-slate-100 dark:border-slate-600 last:border-b-0 ${
-                  selectedModelId === model.id ? 'bg-blue-50 dark:bg-blue-900/20 border-l-4 border-l-blue-500' : ''
+                  selectedModelId === model.id
+                    ? 'bg-blue-50 dark:bg-blue-900/20 border-l-4 border-l-blue-500'
+                    : ''
                 }`}
               >
                 <div className="flex items-center gap-2">
@@ -132,11 +154,14 @@ export function ModelSelector({ selectedModelId, onModelSelect, disabled }: Mode
                     {model.name}
                   </div>
                   {selectedModelId === model.id && (
-                    <span className="text-xs bg-blue-500 text-white px-2 py-0.5 rounded-full">Active</span>
+                    <span className="text-xs bg-blue-500 text-white px-2 py-0.5 rounded-full">
+                      Active
+                    </span>
                   )}
                 </div>
                 <div className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                  {model.ollama_endpoints?.name} • {model.size ? `${(model.size / 1_000_000_000).toFixed(1)}GB` : 'N/A'}
+                  {model.ollama_endpoints?.name} •{' '}
+                  {model.size ? `${(model.size / 1_000_000_000).toFixed(1)}GB` : 'N/A'}
                 </div>
               </button>
             ))}

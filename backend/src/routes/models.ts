@@ -2,7 +2,7 @@ import express from 'express';
 import { supabase } from '../config/supabase.js';
 import { authenticate, requireAdmin, AuthRequest } from '../middleware/auth.js';
 import logger from '../config/logger.js';
-import { ollamaService } from '../services/ollama.js';
+import { syncEndpointModels, syncLocalEndpoints } from '../services/modelSync.js';
 
 const router = express.Router();
 
@@ -10,6 +10,20 @@ router.get('/', authenticate, async (req: AuthRequest, res) => {
   try {
     logger.info('📥 Models API: Request received');
     logger.info(`📥 Models API: User ID: ${req.user?.id}, Email: ${req.user?.email}`);
+
+    const forceRefresh =
+      req.query.refresh === '1' ||
+      req.query.refresh === 'true' ||
+      req.query.sync === '1';
+
+    try {
+      await syncLocalEndpoints({ force: forceRefresh });
+    } catch (syncError) {
+      logger.warn(
+        'Models API: Live Ollama sync failed, returning cached DB models:',
+        syncError instanceof Error ? syncError.message : syncError
+      );
+    }
 
     const { data: models, error } = await supabase
       .from('models')
@@ -175,53 +189,22 @@ router.post('/sync/:endpointId', authenticate, requireAdmin, async (req: AuthReq
       return res.status(404).json({ error: 'Endpoint not found' });
     }
 
-    const ollamaModels = await ollamaService.fetchModels(endpoint.base_url);
+    const count = await syncEndpointModels(endpoint, { force: true });
 
-    const modelsToInsert = ollamaModels.map(m => ({
-      endpoint_id: endpointId,
-      name: m.name,
-      model_id: m.model || m.name,
-      size: m.size,
-      digest: m.digest,
-      modified_at: m.modified_at,
-      is_enabled: true
-    }));
-
-    const { data: syncedModels, error: syncError } = await supabase
+    const { data: syncedModels, error: modelsError } = await supabase
       .from('models')
-      .upsert(modelsToInsert, {
-        onConflict: 'endpoint_id,model_id',
-        ignoreDuplicates: false
-      })
-      .select();
+      .select('*')
+      .eq('endpoint_id', endpointId)
+      .eq('is_enabled', true);
 
-    if (syncError) throw syncError;
-
-    // Disable models that no longer exist in Ollama (for this endpoint)
-    const ollamaModelIds = new Set(ollamaModels.map(m => m.model || m.name));
-    const { data: dbModels } = await supabase
-      .from('models')
-      .select('id, name, model_id')
-      .eq('endpoint_id', endpointId);
-
-    if (dbModels) {
-      const staleModels = dbModels.filter(m => !ollamaModelIds.has(m.model_id));
-      if (staleModels.length > 0) {
-        const staleModelIds = staleModels.map(m => m.id);
-        await supabase
-          .from('models')
-          .update({ is_enabled: false })
-          .in('id', staleModelIds);
-        logger.info(`Disabled ${staleModels.length} stale model(s) for endpoint ${endpointId}`);
-      }
-    }
+    if (modelsError) throw modelsError;
 
     await supabase.from('audit_logs').insert({
       user_id: req.user!.id,
       action: 'models_synced',
       resource_type: 'endpoint',
       resource_id: endpointId,
-      details: { count: syncedModels?.length || 0 }
+      details: { count }
     });
 
     res.json({ message: 'Models synced successfully', models: syncedModels });
